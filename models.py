@@ -1,6 +1,7 @@
 import uuid
 from typing import List, Dict, Any, Optional
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, asdict
+
 
 @dataclass
 class CanonicalProfile:
@@ -11,9 +12,12 @@ class CanonicalProfile:
     location: Optional[Dict[str, str]] = None
     links: Dict[str, Any] = field(default_factory=lambda: {"other": []})
     headline: Optional[str] = None
-    years_experience: Optional[int] = None
+    years_experience: Optional[float] = None
     skills: List[Dict[str, Any]] = field(default_factory=list)
     experience: List[Dict[str, Any]] = field(default_factory=list)
     education: List[Dict[str, Any]] = field(default_factory=list)
     provenance: List[Dict[str, Any]] = field(default_factory=list)
     overall_confidence: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)

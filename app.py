@@ -2,130 +2,166 @@ import streamlit as st
 import os
 import json
 import tempfile
-from parsers import StructuredParser, UnstructuredParser
+from parsers import StructuredParser, UnstructuredParser, ResumeParser
 from pipeline import TransformerPipeline
 from projection import ProjectionLayer
+from config import DEFAULT_CONFIG
 
-# --- Page Configuration ---
 st.set_page_config(page_title="Candidate Profile Transformer", layout="wide")
-st.title("🧩 Multi-Source Candidate Profile Transformer")
-st.markdown("Upload candidate files (CSV, JSON, PDF, DOCX, TXT) to merge and normalize them into a canonical JSON profile.")
+st.title("Multi-Source Candidate Profile Transformer")
+st.markdown(
+    "Merge **Recruiter CSV Export** (structured) with **Resume files** (unstructured) "
+    "into a single canonical profile per candidate."
+)
 
-# --- Default Projection Config ---
-DEFAULT_CONFIG = """{
-  "fields": [
-    { "path": "full_name", "required": true },
-    { "path": "primary_email", "from": "emails[0]", "required": true },
-    { "path": "phone", "from": "phones[0]" },
-    { "path": "skills", "from": "skills[].name" },
-    { "path": "experience", "from": "experience" }
-  ],
-  "include_confidence": true,
-  "include_provenance": true,
-  "on_missing": "null"
-}"""
 
-# --- UI Layout ---
-col1, col2 = st.columns([1, 1])
+col_a, col_b = st.columns([1, 1])
 
-with col1:
-    st.subheader("1. Input Sources")
-    uploaded_files = st.file_uploader(
-        "Upload Candidate Files", 
+with col_a:
+    st.subheader("Group A — Structured Sources")
+    st.caption("Recruiter CSV Export (required columns: name, email, phone, current_company, title)")
+    csv_files = st.file_uploader(
+        "Upload Recruiter CSV",
         accept_multiple_files=True,
-        type=["csv", "json", "pdf", "docx", "txt"]
+        type=["csv"],
+        key="csv_uploader",
     )
     
+
+with col_b:
+    st.subheader("Group B — Unstructured Sources")
+    st.caption("Resume files: PDF or DOCX")
+    resume_files = st.file_uploader(
+        "Upload Resume Files",
+        accept_multiple_files=True,
+        type=["pdf", "docx"],
+        key="resume_uploader",
+    )
+    
+
+st.divider()
+
+col_cfg, col_opts = st.columns([2, 1])
+with col_cfg:
+    st.subheader("Projection Configuration")
+    config_text = st.text_area("config.json", value=DEFAULT_CONFIG, height=280)
+
+with col_opts:
+    st.subheader("Pipeline Options")
     confidence_threshold = st.slider(
-        "Confidence Threshold Filter", 
-        min_value=0.0, max_value=1.0, value=0.7, step=0.05,
-        help="Data extracted with a confidence score below this threshold will be discarded."
+        "Confidence Threshold",
+        min_value=0.0,
+        max_value=1.0,
+        value=0.7,
+        step=0.05,
+        help="Values below this threshold are discarded (wrong-but-confident is worse than honestly-empty).",
     )
 
-with col2:
-    st.subheader("2. Projection Configuration")
-    config_text = st.text_area("Edit config.json", value=DEFAULT_CONFIG, height=250)
-
-# --- Processing Pipeline ---
 if st.button("Run Transformation Pipeline", type="primary"):
-    if not uploaded_files:
-        st.warning("Please upload at least one candidate file to begin.")
+    has_structured = bool(csv_files)
+    has_unstructured = bool(resume_files)
+
+    if not has_structured:
+        st.error("Upload at least one structured source (Recruiter CSV).")
         st.stop()
-        
+    if not has_unstructured:
+        st.error("Upload at least one unstructured source (Resume PDF).")
+        st.stop()
+
     try:
-        # Validate JSON config first
         config_data = json.loads(config_text)
-    except json.JSONDecodeError:
-        st.error("Invalid JSON configuration. Please check your syntax.")
+    except json.JSONDecodeError as exc:
+        st.error(f"Invalid JSON configuration: {exc}")
         st.stop()
 
-    with st.spinner("Processing documents and resolving entities..."):
-        # Use a temporary directory to handle Streamlit's in-memory uploaded files
+    with st.spinner("Parsing sources, resolving entities, and projecting output..."):
         with tempfile.TemporaryDirectory() as temp_dir:
-            
-            # Save uploaded files to temp dir
-            for uploaded_file in uploaded_files:
-                file_path = os.path.join(temp_dir, uploaded_file.name)
-                with open(file_path, "wb") as f:
-                    f.write(uploaded_file.getbuffer())
-                    
-            # Save config to temp dir
-            config_path = os.path.join(temp_dir, "config.json")
-            with open(config_path, "w") as f:
-                f.write(config_text)
+            all_uploads = []
+            for group in (csv_files, resume_files):
+                if group:
+                    all_uploads.extend(group)
 
-            # Initialize Pipeline
+            for uploaded in all_uploads:
+                path = os.path.join(temp_dir, uploaded.name)
+                with open(path, "wb") as f:
+                    f.write(uploaded.getbuffer())
+
+            config_path = os.path.join(temp_dir, "config.json")
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump(config_data, f, indent=2)
+
             pipeline = TransformerPipeline(confidence_threshold=confidence_threshold)
-            
-            # Track parsing status
-            success_count = 0
+            parse_log = []
             errors = []
 
-            # Ingest Directory
             for filename in os.listdir(temp_dir):
                 if filename == "config.json":
                     continue
-                    
                 filepath = os.path.join(temp_dir, filename)
-                ext = filename.lower().split('.')[-1]
-                
+                ext = filename.lower().rsplit(".", 1)[-1]
+
                 try:
-                    if ext == 'csv':
+                    if ext == "csv":
                         records = StructuredParser.parse_csv(filepath)
-                        for r in records: pipeline.ingest_record(r)
-                    elif ext == 'json':
+                        for record in records:
+                            pipeline.ingest_record(record)
+                        parse_log.append(f"CSV: {filename} → {len(records)} row(s)")
+                    elif ext == "json":
                         records = StructuredParser.parse_ats_json(filepath)
-                        for r in records: pipeline.ingest_record(r)
-                    elif ext in ['pdf', 'docx', 'txt']:
-                        record = UnstructuredParser.parse(filepath)
+                        for record in records:
+                            pipeline.ingest_record(record)
+                        parse_log.append(f"JSON: {filename} → {len(records)} record(s)")
+                    elif ext in ("pdf", "docx"):
+                        record = ResumeParser.parse(filepath)
                         pipeline.ingest_record(record)
-                    success_count += 1
-                except Exception as e:
-                    errors.append(f"{filename}: {str(e)}")
+                        parse_log.append(f"Resume: {filename}")
+                    elif ext == "txt":
+                        record = UnstructuredParser.parse_notes(filepath)
+                        pipeline.ingest_record(record)
+                        parse_log.append(f"Notes: {filename}")
+                except Exception as exc:
+                    errors.append(f"{filename}: {exc}")
 
-            # Extract Canonical Profiles & Project
-            canonical_profiles = pipeline.get_all_profiles()
+            profiles = pipeline.get_all_profiles()
+
             try:
-                final_output = ProjectionLayer.project(canonical_profiles, config_path)
-                
-                # --- Render Results ---
-                st.success(f"Successfully processed {success_count} files. Resolved {len(canonical_profiles)} unique candidate(s).")
-                
-                if errors:
-                    with st.expander("Show Parsing Errors"):
-                        for err in errors:
-                            st.error(err)
+                final_output = ProjectionLayer.project(profiles, config_path)
+            except Exception as exc:
+                st.error(f"Projection error: {exc}")
+                st.stop()
 
-                st.subheader("Final Projected Output")
+            st.success(
+                f"Resolved **{len(profiles)}** unique candidate(s) from "
+                f"{len(all_uploads)} uploaded file(s)."
+            )
+
+            if parse_log:
+                with st.expander("Parsing log"):
+                    for entry in parse_log:
+                        st.text(entry)
+
+            if errors:
+                with st.expander("Parsing errors (non-fatal)"):
+                    for err in errors:
+                        st.warning(err)
+
+            tab_projected, tab_canonical = st.tabs(["Projected Output", "Canonical Profiles"])
+
+            with tab_projected:
                 st.json(final_output)
-                
-                # Add a download button for the final JSON
                 st.download_button(
-                    label="Download Output JSON",
+                    label="Download projected JSON",
                     data=json.dumps(final_output, indent=2),
-                    file_name="canonical_profiles.json",
-                    mime="application/json"
+                    file_name="projected_profiles.json",
+                    mime="application/json",
                 )
 
-            except Exception as e:
-                st.error(f"Projection Error: {str(e)}")
+            with tab_canonical:
+                canonical = [p.to_dict() for p in profiles]
+                st.json(canonical)
+                st.download_button(
+                    label="Download canonical JSON",
+                    data=json.dumps(canonical, indent=2),
+                    file_name="canonical_profiles.json",
+                    mime="application/json",
+                )

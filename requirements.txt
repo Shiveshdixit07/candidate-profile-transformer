@@ -4,3 +4,6 @@ python-docx
 phonenumbers
 pycountry
 streamlit
+pydantic 
+pandas 
+PyPDF2 
